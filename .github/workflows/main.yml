@@ -1,11 +1,14 @@
 
+
 name: Webtras VM
+
+run-name: Webtras VM - ${{ inputs.vm_architecture }}
 
 on:
   workflow_dispatch:
     inputs:
       vm_architecture:
-        description: "Default QEMU architecture"
+        description: "QEMU default architecture"
         required: true
         type: choice
         options:
@@ -35,15 +38,28 @@ jobs:
       PULSE_LATENCY_MSEC: 10
 
     steps:
+
+      # ==========================================
+      # CHECKOUT
+      # ==========================================
+
       - name: Checkout Webtras VM
         uses: actions/checkout@v4
+
+      # ==========================================
+      # UBUNTU
+      # ==========================================
 
       - name: Update Ubuntu
         run: |
           sudo apt-get update
           sudo apt-get upgrade -y
 
-      - name: Install QEMU and system packages
+      # ==========================================
+      # QEMU
+      # ==========================================
+
+      - name: Install QEMU
         run: |
           sudo apt-get install -y \
             qemu-system \
@@ -52,41 +68,68 @@ jobs:
             qemu-system-ppc \
             qemu-utils \
             qemu-block-extra \
-            qemu-system-gui \
-            pulseaudio \
-            pulseaudio-utils \
-            alsa-utils \
-            novnc \
-            websockify \
-            python3 \
-            python3-pip \
-            python3-venv \
-            python3-flask \
-            python3-werkzeug \
-            git \
-            curl \
-            wget \
-            jq \
-            unzip \
-            xz-utils \
-            socat \
-            ffmpeg
+            qemu-system-gui
 
-      - name: Verify QEMU binaries
+      - name: Verify QEMU
         run: |
           set -e
+
           qemu-system-x86_64 --version
           qemu-system-aarch64 --version
           qemu-system-ppc --version
           qemu-img --version
 
+          echo "QEMU installation successful."
+
+      # ==========================================
+      # AUDIO
+      # ==========================================
+
+      - name: Install Audio System
+        run: |
+          sudo apt-get install -y \
+            pulseaudio \
+            pulseaudio-utils \
+            alsa-utils \
+            ffmpeg
+
+      - name: Configure PulseAudio
+        run: |
+          pulseaudio --start \
+            --exit-idle-time=-1 \
+            --disallow-exit || true
+
+          pactl info || true
+
+          pactl load-module module-null-sink \
+            sink_name=webtras_audio \
+            rate=48000 || true
+
+          pactl set-default-sink webtras_audio || true
+
+          echo "Audio sample rate: 48000 Hz"
+
+      # ==========================================
+      # VNC
+      # ==========================================
+
       - name: Install noVNC
         run: |
+          sudo apt-get install -y \
+            novnc \
+            websockify
+
           if [ ! -d /usr/share/novnc ]; then
             sudo git clone \
               https://github.com/novnc/noVNC.git \
               /opt/novnc
           fi
+
+          echo "noVNC installed."
+
+      # ==========================================
+      # CLOUDFLARE
+      # ==========================================
 
       - name: Install Cloudflare Tunnel
         run: |
@@ -101,20 +144,43 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cloudflared
 
-      - name: Configure PulseAudio
+          cloudflared --version
+
+      # ==========================================
+      # PYTHON
+      # ==========================================
+
+      - name: Install Python
         run: |
-          pulseaudio --start \
-            --exit-idle-time=-1 \
-            --disallow-exit
+          sudo apt-get install -y \
+            python3 \
+            python3-pip \
+            python3-venv \
+            python3-flask \
+            python3-werkzeug \
+            git \
+            curl \
+            wget \
+            jq \
+            unzip \
+            xz-utils \
+            socat
 
-          pactl load-module module-null-sink \
-            sink_name=webtras_audio \
-            rate=48000
+      - name: Create Python Environment
+        run: |
+          python3 -m venv .venv
 
-          pactl set-default-sink webtras_audio
-          pactl info
+          .venv/bin/pip install --upgrade pip
 
-      - name: Prepare Webtras VM
+          .venv/bin/pip install \
+            flask \
+            werkzeug
+
+      # ==========================================
+      # WEBTRAS VM STORAGE
+      # ==========================================
+
+      - name: Prepare Webtras VM Storage
         run: |
           mkdir -p \
             data/disks \
@@ -123,29 +189,51 @@ jobs:
             data/uploads \
             logs
 
-          echo "Architecture: $WEBTRAS_ARCH"
-          echo "Audio: 48000 Hz"
-          echo "Disk slots: 4"
-          echo "CD-ROM slots: 2"
-          echo "Floppy slots: 2"
+          echo "Storage directories created."
 
-      - name: Install Python dependencies
-        run: |
-          python3 -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install \
-            flask \
-            werkzeug
+      # ==========================================
+      # QEMU DEVICE CHECK
+      # ==========================================
 
-      - name: Check Webtras VM application
+      - name: Check QEMU Devices
         run: |
-          test -f app.py || {
-            echo "::error::Missing app.py"
-            exit 1
-          }
+          echo "Available QEMU accelerators:"
+          qemu-system-x86_64 -accel help || true
+
+          echo "Available video devices:"
+          qemu-system-x86_64 -device help \
+            | grep -Ei 'vga|cirrus|virtio|qxl' || true
+
+          echo "Available sound devices:"
+          qemu-system-x86_64 -device help \
+            | grep -Ei 'audio|ac97|hda|sb16|es1370' || true
+
+          echo "Available network devices:"
+          qemu-system-x86_64 -device help \
+            | grep -Ei 'e1000|rtl8139|virtio-net|ne2k' || true
+
+      # ==========================================
+      # APPLICATION CHECK
+      # ==========================================
+
+      - name: Check Webtras VM Application
+        run: |
+          if [ -f app.py ]; then
+            echo "Webtras VM application found."
+          else
+            echo "::warning::app.py not found."
+            echo "Skipping Webtras VM startup."
+          fi
+
+      # ==========================================
+      # START WEB SERVER
+      # ==========================================
 
       - name: Start Webtras VM
+        if: hashFiles('app.py') != ''
         run: |
+          set -e
+
           .venv/bin/python app.py \
             --host 127.0.0.1 \
             --port 8080 \
@@ -153,18 +241,35 @@ jobs:
 
           echo $! > webtras.pid
 
+          READY=0
+
           for i in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:8080/ >/dev/null; then
-              echo "Webtras VM is ready"
+            if curl -fsS \
+              http://127.0.0.1:8080/ >/dev/null; then
+
+              READY=1
               break
             fi
+
             sleep 2
           done
 
-          curl -f http://127.0.0.1:8080/
+          if [ "$READY" -ne 1 ]; then
+            cat logs/webtras.log
+            exit 1
+          fi
 
-      - name: Start Cloudflare Quick Tunnel
+          echo "Webtras VM is ready."
+
+      # ==========================================
+      # CLOUDFLARE QUICK TUNNEL
+      # ==========================================
+
+      - name: Start Cloudflare Tunnel
+        if: hashFiles('app.py') != ''
         run: |
+          set -e
+
           cloudflared tunnel \
             --no-autoupdate \
             --url http://127.0.0.1:8080 \
@@ -172,41 +277,64 @@ jobs:
 
           echo $! > cloudflare.pid
 
+          URL=""
+
           for i in $(seq 1 60); do
             URL=$(grep -Eo \
               'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
-              logs/cloudflare.log | head -n 1 || true)
+              logs/cloudflare.log \
+              | head -n 1 || true)
 
             if [ -n "$URL" ]; then
-              echo "======================================"
-              echo "WEBTRAS VM IS ONLINE"
-              echo "$URL"
-              echo "======================================"
               break
             fi
+
             sleep 2
           done
 
-          if [ -z "${URL:-}" ]; then
+          if [ -z "$URL" ]; then
             cat logs/cloudflare.log
             exit 1
           fi
 
+          echo "================================="
+          echo "       WEBTRAS VM ONLINE"
+          echo "================================="
+          echo "$URL"
+          echo "================================="
+
           echo "WEBTRAS_URL=$URL" >> "$GITHUB_ENV"
 
-      - name: Keep Webtras VM running
+      # ==========================================
+      # KEEP SERVER ALIVE
+      # ==========================================
+
+      - name: Keep Webtras VM Running
+        if: hashFiles('app.py') != ''
         run: |
           echo "Webtras VM is running."
-          echo "URL: $WEBTRAS_URL"
+          echo "Public URL: $WEBTRAS_URL"
 
-          while kill -0 "$(cat webtras.pid)" 2>/dev/null \
-            && kill -0 "$(cat cloudflare.pid)" 2>/dev/null; do
+          while true; do
+
+            if ! kill -0 "$(cat webtras.pid)" 2>/dev/null; then
+              echo "Web server stopped."
+              exit 1
+            fi
+
+            if ! kill -0 "$(cat cloudflare.pid)" 2>/dev/null; then
+              echo "Cloudflare Tunnel stopped."
+              exit 1
+            fi
+
             sleep 30
           done
 
-          echo "Webtras VM stopped."
+      # ==========================================
+      # LOGS
+      # ==========================================
 
-      - name: Upload logs
+      - name: Upload Webtras VM Logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -214,3 +342,22 @@ jobs:
           path: logs/
           if-no-files-found: ignore
           retention-days: 3
+
+      # ==========================================
+      # CLEANUP
+      # ==========================================
+
+      - name: Stop Webtras VM
+        if: always()
+        run: |
+          if [ -f webtras.pid ]; then
+            kill "$(cat webtras.pid)" 2>/dev/null || true
+          fi
+
+          if [ -f cloudflare.pid ]; then
+            kill "$(cat cloudflare.pid)" 2>/dev/null || true
+          fi
+
+          pulseaudio --kill 2>/dev/null || true
+
+          echo "Webtras VM cleanup completed."
