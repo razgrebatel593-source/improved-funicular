@@ -1,0 +1,216 @@
+
+name: Webtras VM
+
+on:
+  workflow_dispatch:
+    inputs:
+      vm_architecture:
+        description: "Default QEMU architecture"
+        required: true
+        type: choice
+        options:
+          - x86_64
+          - aarch64
+          - ppc
+        default: x86_64
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webtras-vm
+  cancel-in-progress: true
+
+jobs:
+  webtras-vm:
+    name: Webtras VM Server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      WEBTRAS_PORT: 8080
+      WEBTRAS_ARCH: ${{ inputs.vm_architecture }}
+      PULSE_SAMPLE_RATE: 48000
+      PULSE_LATENCY_MSEC: 10
+
+    steps:
+      - name: Checkout Webtras VM
+        uses: actions/checkout@v4
+
+      - name: Update Ubuntu
+        run: |
+          sudo apt-get update
+          sudo apt-get upgrade -y
+
+      - name: Install QEMU and system packages
+        run: |
+          sudo apt-get install -y \
+            qemu-system \
+            qemu-system-x86 \
+            qemu-system-arm \
+            qemu-system-ppc \
+            qemu-utils \
+            qemu-block-extra \
+            qemu-system-gui \
+            pulseaudio \
+            pulseaudio-utils \
+            alsa-utils \
+            novnc \
+            websockify \
+            python3 \
+            python3-pip \
+            python3-venv \
+            python3-flask \
+            python3-werkzeug \
+            git \
+            curl \
+            wget \
+            jq \
+            unzip \
+            xz-utils \
+            socat \
+            ffmpeg
+
+      - name: Verify QEMU binaries
+        run: |
+          set -e
+          qemu-system-x86_64 --version
+          qemu-system-aarch64 --version
+          qemu-system-ppc --version
+          qemu-img --version
+
+      - name: Install noVNC
+        run: |
+          if [ ! -d /usr/share/novnc ]; then
+            sudo git clone \
+              https://github.com/novnc/noVNC.git \
+              /opt/novnc
+          fi
+
+      - name: Install Cloudflare Tunnel
+        run: |
+          curl -fsSL \
+            https://pkg.cloudflare.com/cloudflare-main.gpg \
+            | sudo gpg --dearmor \
+              -o /usr/share/keyrings/cloudflare-main.gpg
+
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main" \
+            | sudo tee /etc/apt/sources.list.d/cloudflared.list
+
+          sudo apt-get update
+          sudo apt-get install -y cloudflared
+
+      - name: Configure PulseAudio
+        run: |
+          pulseaudio --start \
+            --exit-idle-time=-1 \
+            --disallow-exit
+
+          pactl load-module module-null-sink \
+            sink_name=webtras_audio \
+            rate=48000
+
+          pactl set-default-sink webtras_audio
+          pactl info
+
+      - name: Prepare Webtras VM
+        run: |
+          mkdir -p \
+            data/disks \
+            data/isos \
+            data/floppies \
+            data/uploads \
+            logs
+
+          echo "Architecture: $WEBTRAS_ARCH"
+          echo "Audio: 48000 Hz"
+          echo "Disk slots: 4"
+          echo "CD-ROM slots: 2"
+          echo "Floppy slots: 2"
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install \
+            flask \
+            werkzeug
+
+      - name: Check Webtras VM application
+        run: |
+          test -f app.py || {
+            echo "::error::Missing app.py"
+            exit 1
+          }
+
+      - name: Start Webtras VM
+        run: |
+          .venv/bin/python app.py \
+            --host 127.0.0.1 \
+            --port 8080 \
+            > logs/webtras.log 2>&1 &
+
+          echo $! > webtras.pid
+
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/ >/dev/null; then
+              echo "Webtras VM is ready"
+              break
+            fi
+            sleep 2
+          done
+
+          curl -f http://127.0.0.1:8080/
+
+      - name: Start Cloudflare Quick Tunnel
+        run: |
+          cloudflared tunnel \
+            --no-autoupdate \
+            --url http://127.0.0.1:8080 \
+            > logs/cloudflare.log 2>&1 &
+
+          echo $! > cloudflare.pid
+
+          for i in $(seq 1 60); do
+            URL=$(grep -Eo \
+              'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
+              logs/cloudflare.log | head -n 1 || true)
+
+            if [ -n "$URL" ]; then
+              echo "======================================"
+              echo "WEBTRAS VM IS ONLINE"
+              echo "$URL"
+              echo "======================================"
+              break
+            fi
+            sleep 2
+          done
+
+          if [ -z "${URL:-}" ]; then
+            cat logs/cloudflare.log
+            exit 1
+          fi
+
+          echo "WEBTRAS_URL=$URL" >> "$GITHUB_ENV"
+
+      - name: Keep Webtras VM running
+        run: |
+          echo "Webtras VM is running."
+          echo "URL: $WEBTRAS_URL"
+
+          while kill -0 "$(cat webtras.pid)" 2>/dev/null \
+            && kill -0 "$(cat cloudflare.pid)" 2>/dev/null; do
+            sleep 30
+          done
+
+          echo "Webtras VM stopped."
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webtras-vm-logs
+          path: logs/
+          if-no-files-found: ignore
+          retention-days: 3
