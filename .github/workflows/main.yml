@@ -29,10 +29,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: webtras-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   webtras:
     runs-on: ubuntu-24.04
@@ -49,63 +45,116 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install QEMU and system packages
+      # FIX: refresh package indexes before installation.
+      # This is NOT apt-get upgrade.
+      - name: Refresh Ubuntu package indexes
         shell: bash
         run: |
           set -euo pipefail
 
-          sudo apt-get install -y --no-install-recommends \
-            qemu-system-x86 \
-            qemu-system-arm \
-            qemu-system-ppc \
-            qemu-utils \
-            qemu-efi-aarch64 \
-            novnc \
-            websockify \
-            nodejs \
-            npm \
-            curl \
-            wget \
-            jq \
-            openssl \
-            ca-certificates \
-            xz-utils \
-            unzip \
-            procps
+          for attempt in 1 2 3; do
+            echo "Refreshing package indexes: attempt $attempt"
 
+            if sudo apt-get \
+              -o Acquire::Retries=3 \
+              -o Acquire::http::Timeout=30 \
+              -o Acquire::https::Timeout=30 \
+              update; then
+              break
+            fi
+
+            if [ "$attempt" -eq 3 ]; then
+              echo "Could not refresh Ubuntu package indexes."
+              exit 1
+            fi
+
+            sleep 10
+          done
+
+      - name: Install QEMU and dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PACKAGES=(
+            qemu-system-x86
+            qemu-system-arm
+            qemu-system-ppc
+            qemu-utils
+            qemu-efi-aarch64
+            novnc
+            nodejs
+            npm
+            curl
+            wget
+            jq
+            openssl
+            ca-certificates
+            xz-utils
+            unzip
+            procps
+          )
+
+          for attempt in 1 2 3; do
+            echo "Installing packages: attempt $attempt"
+
+            if sudo apt-get \
+              -o Acquire::Retries=3 \
+              -o Acquire::http::Timeout=30 \
+              -o Acquire::https::Timeout=30 \
+              install -y --no-install-recommends "${PACKAGES[@]}"; then
+              break
+            fi
+
+            if [ "$attempt" -eq 3 ]; then
+              echo "Package installation failed."
+              exit 1
+            fi
+
+            echo "Retrying after refreshing package indexes..."
+            sudo apt-get update
+            sleep 10
+          done
+
+          qemu-img --version
           node --version
           npm --version
-          qemu-img --version
 
-      - name: Install Node WebSocket dependency
+      - name: Install WebSocket dependency
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/webtras"
-          cd "$GITHUB_WORKSPACE/webtras"
+
+          mkdir -p webtras
+          cd webtras
+
           npm init -y >/dev/null
           npm install --omit=dev ws
 
-      - name: Download Cloudflare Tunnel
+      - name: Install Cloudflare Tunnel
         shell: bash
         run: |
           set -euo pipefail
 
           mkdir -p "$GITHUB_WORKSPACE/bin"
 
-          ARCH_CF="amd64"
-          if [ "$(dpkg --print-architecture)" = "arm64" ]; then
-            ARCH_CF="arm64"
-          fi
+          case "$(dpkg --print-architecture)" in
+            amd64) CF_ARCH="amd64" ;;
+            arm64) CF_ARCH="arm64" ;;
+            *)
+              echo "Unsupported runner architecture."
+              exit 1
+              ;;
+          esac
 
-          curl -fL \
-            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${ARCH_CF}" \
+          curl -fL --retry 5 --retry-delay 3 \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}" \
             -o "$GITHUB_WORKSPACE/bin/cloudflared"
 
           chmod +x "$GITHUB_WORKSPACE/bin/cloudflared"
           "$GITHUB_WORKSPACE/bin/cloudflared" --version
 
-      - name: Prepare Webtras directories
+      - name: Prepare VM storage
         shell: bash
         run: |
           set -euo pipefail
@@ -123,8 +172,31 @@ jobs:
               data/disks/system.qcow2 "$DISK_SIZE"
           fi
 
-          echo "Directories ready."
-          du -sh data || true
+          qemu-img info data/disks/system.qcow2
+
+      - name: Validate VM settings
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$RAM" =~ ^[0-9]+$ ]] ||
+             [ "$RAM" -lt 512 ] ||
+             [ "$RAM" -gt 16384 ]; then
+            echo "RAM must be between 512 and 16384 MB."
+            exit 1
+          fi
+
+          if ! [[ "$CPU" =~ ^[0-9]+$ ]] ||
+             [ "$CPU" -lt 1 ] ||
+             [ "$CPU" -gt 8 ]; then
+            echo "CPU must be between 1 and 8."
+            exit 1
+          fi
+
+          if ! [[ "$DISK_SIZE" =~ ^[1-9][0-9]*(M|G|T)$ ]]; then
+            echo "Disk size must look like 512M, 32G or 1T."
+            exit 1
+          fi
 
       - name: Create QEMU launcher
         shell: bash
@@ -135,15 +207,10 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
 
-          ARCH="${ARCH:-x86_64}"
-          RAM="${RAM:-4096}"
-          CPU="${CPU:-2}"
-
           DISK="$GITHUB_WORKSPACE/data/disks/system.qcow2"
           QMP="/tmp/webtras-qmp.sock"
           PIDFILE="/tmp/webtras-qemu.pid"
 
-          mkdir -p "$GITHUB_WORKSPACE/logs"
           rm -f "$QMP" "$PIDFILE"
 
           case "$ARCH" in
@@ -151,6 +218,7 @@ jobs:
               QEMU="qemu-system-x86_64"
               MACHINE="q35"
               CPU_MODEL="max"
+              DRIVE_IF="virtio"
               EXTRA=(
                 -device virtio-vga
                 -device qemu-xhci
@@ -161,14 +229,14 @@ jobs:
               QEMU="qemu-system-aarch64"
               MACHINE="virt"
               CPU_MODEL="cortex-a72"
-              EFI="/usr/share/AAVMF/AAVMF_CODE.fd"
-
+              DRIVE_IF="virtio"
               EXTRA=(
                 -device virtio-gpu-pci
                 -device qemu-xhci
                 -device usb-tablet
               )
 
+              EFI="/usr/share/AAVMF/AAVMF_CODE.fd"
               if [ -f "$EFI" ]; then
                 EXTRA+=(-bios "$EFI")
               fi
@@ -177,8 +245,9 @@ jobs:
               QEMU="qemu-system-ppc"
               MACHINE="mac99"
               CPU_MODEL="G4"
+              DRIVE_IF="ide"
               EXTRA=(
-                -device VGA
+                -vga std
                 -device usb-kbd
                 -device usb-mouse
               )
@@ -189,10 +258,7 @@ jobs:
               ;;
           esac
 
-          if ! command -v "$QEMU" >/dev/null 2>&1; then
-            echo "QEMU binary not found: $QEMU"
-            exit 1
-          fi
+          command -v "$QEMU" >/dev/null
 
           "$QEMU" \
             -name "Webtras VM" \
@@ -200,7 +266,7 @@ jobs:
             -cpu "$CPU_MODEL" \
             -m "$RAM" \
             -smp "$CPU" \
-            -drive "file=$DISK,if=virtio,format=qcow2" \
+            -drive "file=$DISK,if=$DRIVE_IF,format=qcow2" \
             -boot menu=on \
             -vnc 127.0.0.1:0 \
             -qmp "unix:$QMP,server=on,wait=off" \
@@ -217,26 +283,23 @@ jobs:
 
           chmod +x start-vm.sh
 
-      - name: Start QEMU
+      - name: Start virtual machine
         shell: bash
         run: |
           set -euo pipefail
+
           ./start-vm.sh
           sleep 3
 
-          if [ ! -S /tmp/webtras-qmp.sock ]; then
-            echo "QMP socket was not created."
+          test -S /tmp/webtras-qmp.sock
+          test -f /tmp/webtras-qemu.pid
+
+          if ! kill -0 "$(cat /tmp/webtras-qemu.pid)" 2>/dev/null; then
+            echo "QEMU process is not running."
             exit 1
           fi
 
-          if [ ! -f /tmp/webtras-qemu.pid ]; then
-            echo "QEMU PID file was not created."
-            exit 1
-          fi
-
-          cat /tmp/webtras-qemu.pid
-
-      - name: Start Webtras Node server
+      - name: Create Webtras server and browser interface
         shell: bash
         run: |
           set -euo pipefail
@@ -249,7 +312,6 @@ jobs:
           const fs = require("fs");
           const path = require("path");
           const net = require("net");
-          const crypto = require("crypto");
           const { execFile } = require("child_process");
           const WebSocket = require("ws");
 
@@ -263,30 +325,28 @@ jobs:
           const TOKEN = process.env.WEBTRAS_TOKEN;
           const PORT = 8080;
           const MAX_UPLOAD = 4 * 1024 * 1024 * 1024;
-          const MAX_DISK_BYTES = 2 * 1024 * 1024 * 1024 * 1024;
+          const MAX_DISK = 2 * 1024 * 1024 * 1024 * 1024;
 
-          function authorized(req) {
+          function auth(req) {
             const url = new URL(req.url, "http://localhost");
-            return (
-              req.headers.authorization === `Bearer ${TOKEN}` ||
-              url.searchParams.get("token") === TOKEN
-            );
+            return req.headers.authorization === "Bearer " + TOKEN ||
+              url.searchParams.get("token") === TOKEN;
           }
 
-          function json(res, status, data) {
-            res.writeHead(status, {
+          function json(res, code, data) {
+            res.writeHead(code, {
               "Content-Type": "application/json",
               "Cache-Control": "no-store"
             });
             res.end(JSON.stringify(data));
           }
 
-          function readBody(req, limit = 65536) {
+          function bodyJSON(req, limit = 65536) {
             return new Promise((resolve, reject) => {
               let data = "";
               req.on("data", chunk => {
                 data += chunk;
-                if (data.length > limit) {
+                if (Buffer.byteLength(data) > limit) {
                   reject(new Error("Request too large"));
                   req.destroy();
                 }
@@ -302,32 +362,104 @@ jobs:
             });
           }
 
-          function safeName(name) {
-            return typeof name === "string" &&
-              /^[a-zA-Z0-9_-]{1,60}$/.test(name);
-          }
-
           function runQemuImg(args) {
             return new Promise((resolve, reject) => {
               execFile("qemu-img", args, {
                 timeout: 120000,
                 maxBuffer: 1024 * 1024
               }, (error, stdout, stderr) => {
-                if (error) {
-                  reject(new Error(stderr || error.message));
-                } else {
-                  resolve(stdout);
-                }
+                if (error) reject(new Error(stderr || error.message));
+                else resolve(stdout);
               });
             });
           }
 
-          async function listDisks() {
+          function qmpCommand(command) {
+            return new Promise((resolve, reject) => {
+              const socket = net.createConnection("/tmp/webtras-qmp.sock");
+              let buffer = "";
+              let stage = 0;
+              let done = false;
+
+              const timer = setTimeout(() => {
+                if (!done) {
+                  done = true;
+                  socket.destroy();
+                  reject(new Error("QMP timeout"));
+                }
+              }, 7000);
+
+              function finish(error, result) {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                socket.end();
+                if (error) reject(error);
+                else resolve(result);
+              }
+
+              socket.on("connect", () => {});
+
+              socket.on("data", chunk => {
+                buffer += chunk.toString();
+
+                while (buffer.includes("\n")) {
+                  const index = buffer.indexOf("\n");
+                  const line = buffer.slice(0, index).trim();
+                  buffer = buffer.slice(index + 1);
+
+                  if (!line) continue;
+
+                  let message;
+                  try {
+                    message = JSON.parse(line);
+                  } catch {
+                    continue;
+                  }
+
+                  if (stage === 0 && message.QMP) {
+                    stage = 1;
+                    socket.write(
+                      JSON.stringify({ execute: "qmp_capabilities" }) + "\r\n"
+                    );
+                    continue;
+                  }
+
+                  if (stage === 1 && message.return !== undefined) {
+                    stage = 2;
+                    socket.write(
+                      JSON.stringify({ execute: command }) + "\r\n"
+                    );
+                    continue;
+                  }
+
+                  if (message.error) {
+                    finish(new Error(
+                      message.error.desc || "QMP command failed"
+                    ));
+                    return;
+                  }
+
+                  if (stage === 2 && message.return !== undefined) {
+                    finish(null, message);
+                    return;
+                  }
+                }
+              });
+
+              socket.on("error", err => finish(err));
+              socket.on("close", () => {
+                if (!done) finish(new Error("QMP connection closed"));
+              });
+            });
+          }
+
+          async function getDisks() {
             const files = await fs.promises.readdir(DISKS);
             const result = [];
 
-            for (const file of files) {
-              const full = path.join(DISKS, file);
+            for (const name of files) {
+              const full = path.join(DISKS, name);
 
               try {
                 const stat = await fs.promises.stat(full);
@@ -335,17 +467,16 @@ jobs:
 
                 let info = {};
                 try {
-                  const output = await runQemuImg([
+                  info = JSON.parse(await runQemuImg([
                     "info", "--output=json", full
-                  ]);
-                  info = JSON.parse(output);
+                  ]));
                 } catch {}
 
                 result.push({
-                  name: file,
+                  name,
                   bytes: stat.size,
                   virtualSize: info["virtual-size"] || null,
-                  format: info.format || path.extname(file).slice(1) || "unknown"
+                  format: info.format || path.extname(name).slice(1)
                 });
               } catch {}
             }
@@ -355,9 +486,9 @@ jobs:
 
           const server = http.createServer(async (req, res) => {
             const url = new URL(req.url, "http://localhost");
-            const pathname = decodeURIComponent(url.pathname);
+            const pathname = url.pathname;
 
-            if (pathname.startsWith("/api/") && !authorized(req)) {
+            if (pathname.startsWith("/api/") && !auth(req)) {
               return json(res, 401, { error: "Unauthorized" });
             }
 
@@ -367,7 +498,7 @@ jobs:
 
             if (pathname === "/api/disks" && req.method === "GET") {
               try {
-                return json(res, 200, { disks: await listDisks() });
+                return json(res, 200, { disks: await getDisks() });
               } catch (e) {
                 return json(res, 500, { error: e.message });
               }
@@ -375,24 +506,22 @@ jobs:
 
             if (pathname === "/api/disks/create" && req.method === "POST") {
               try {
-                const body = await readBody(req);
-
-                const name = body.name;
-                const format = body.format;
-                const size = body.size;
+                const data = await bodyJSON(req);
+                const { name, format, size } = data;
 
                 const formats = [
                   "qcow2", "qcow", "raw", "vdi", "vhdx", "vmdk"
                 ];
 
-                if (!safeName(name)) {
-                  return json(res, 400, {
-                    error: "Invalid disk name. Use letters, numbers, _ or -."
-                  });
+                if (
+                  typeof name !== "string" ||
+                  !/^[a-zA-Z0-9_-]{1,60}$/.test(name)
+                ) {
+                  return json(res, 400, { error: "Invalid disk name." });
                 }
 
                 if (!formats.includes(format)) {
-                  return json(res, 400, { error: "Unsupported disk format." });
+                  return json(res, 400, { error: "Invalid disk format." });
                 }
 
                 if (
@@ -400,36 +529,36 @@ jobs:
                   !/^[1-9][0-9]*(K|M|G|T)$/i.test(size)
                 ) {
                   return json(res, 400, {
-                    error: "Size must look like 512M, 32G or 1T."
+                    error: "Use a size such as 512M, 32G or 1T."
                   });
                 }
 
                 const match = size.match(/^([1-9][0-9]*)(K|M|G|T)$/i);
                 const amount = Number(match[1]);
-                const unit = match[2].toUpperCase();
                 const multiplier = {
                   K: 1024,
                   M: 1024 ** 2,
                   G: 1024 ** 3,
                   T: 1024 ** 4
-                }[unit];
+                }[match[2].toUpperCase()];
 
                 const bytes = amount * multiplier;
 
-                if (!Number.isSafeInteger(bytes) || bytes > MAX_DISK_BYTES) {
+                if (!Number.isSafeInteger(bytes) || bytes > MAX_DISK) {
                   return json(res, 400, {
                     error: "Maximum virtual disk size is 2 TB."
                   });
                 }
 
-                const filename = `${name}.${format}`;
+                const filename = name + "." + format;
                 const destination = path.join(DISKS, filename);
 
-                if (fs.existsSync(destination)) {
+                try {
+                  await fs.promises.access(destination);
                   return json(res, 409, {
                     error: "A disk with this name already exists."
                   });
-                }
+                } catch {}
 
                 await runQemuImg([
                   "create", "-f", format, destination, size
@@ -446,51 +575,74 @@ jobs:
               }
             }
 
+            if (pathname === "/api/qmp" && req.method === "POST") {
+              try {
+                const data = await bodyJSON(req);
+                const allowed = [
+                  "system_reset",
+                  "system_powerdown",
+                  "stop",
+                  "cont",
+                  "quit"
+                ];
+
+                if (!allowed.includes(data.command)) {
+                  return json(res, 400, { error: "Command not allowed." });
+                }
+
+                const result = await qmpCommand(data.command);
+                return json(res, 200, result);
+              } catch (e) {
+                return json(res, 500, { error: e.message });
+              }
+            }
+
             if (pathname === "/api/upload" && req.method === "POST") {
               const target = url.searchParams.get("target") || "uploads";
-              const original = path.basename(
+              const name = path.basename(
                 url.searchParams.get("name") || "upload.bin"
               );
 
-              const directory = target === "isos" ? ISOS :
-                target === "disks" ? DISKS : UPLOADS;
-
-              if (!/^[a-zA-Z0-9_.-]{1,120}$/.test(original)) {
+              if (!/^[a-zA-Z0-9_.-]{1,120}$/.test(name)) {
                 return json(res, 400, { error: "Invalid filename." });
               }
 
-              const destination = path.join(directory, original);
+              const directory =
+                target === "isos" ? ISOS : UPLOADS;
+              const destination = path.join(directory, name);
 
               if (fs.existsSync(destination)) {
                 return json(res, 409, { error: "File already exists." });
               }
 
               let bytes = 0;
+              let failed = false;
+
               const output = fs.createWriteStream(destination, {
                 flags: "wx"
               });
 
               req.on("data", chunk => {
                 bytes += chunk.length;
-                if (bytes > MAX_UPLOAD) {
-                  req.destroy(new Error("Upload too large"));
-                  output.destroy();
+
+                if (bytes > MAX_UPLOAD && !failed) {
+                  failed = true;
+                  req.destroy(new Error("Upload exceeds 4 GB."));
+                  output.destroy(new Error("Upload exceeds 4 GB."));
                 }
               });
 
               req.pipe(output);
 
               output.on("finish", () => {
-                json(res, 201, {
-                  ok: true,
-                  name: original,
-                  bytes
-                });
+                if (!failed) {
+                  json(res, 201, { ok: true, name, bytes });
+                }
               });
 
               output.on("error", err => {
                 try { fs.unlinkSync(destination); } catch {}
-                if (!res.headersSent) {
+                if (!res.headersSent && !res.destroyed) {
                   json(res, 500, { error: err.message });
                 }
               });
@@ -498,106 +650,27 @@ jobs:
               return;
             }
 
-            if (pathname === "/api/qmp" && req.method === "POST") {
-              try {
-                const body = await readBody(req);
-                const allowed = new Set([
-                  "system_reset",
-                  "system_powerdown",
-                  "stop",
-                  "cont",
-                  "quit"
-                ]);
-
-                if (!allowed.has(body.command)) {
-                  return json(res, 400, { error: "Command not allowed." });
-                }
-
-                const socket = net.createConnection("/tmp/webtras-qmp.sock");
-                let buffer = "";
-                let greeting = false;
-                let finished = false;
-
-                const timeout = setTimeout(() => {
-                  if (!finished) {
-                    finished = true;
-                    socket.destroy();
-                    json(res, 504, { error: "QMP timeout." });
-                  }
-                }, 5000);
-
-                socket.on("data", chunk => {
-                  buffer += chunk.toString();
-
-                  if (!greeting && buffer.includes("\n")) {
-                    greeting = true;
-                    buffer = "";
-                    socket.write(
-                      JSON.stringify({ execute: "qmp_capabilities" }) + "\r\n"
-                    );
-                    return;
-                  }
-
-                  if (greeting && buffer.includes("\n")) {
-                    const lines = buffer.split("\n");
-                    buffer = lines.pop();
-
-                    for (const line of lines) {
-                      try {
-                        const message = JSON.parse(line);
-                        if (message.return !== undefined || message.error) {
-                          if (!finished) {
-                            finished = true;
-                            clearTimeout(timeout);
-                            socket.end();
-                            json(res, message.error ? 500 : 200, message);
-                          }
-                          return;
-                        }
-                      } catch {}
-                    }
-                  }
-                });
-
-                socket.on("connect", () => {});
-                socket.on("error", err => {
-                  if (!finished) {
-                    finished = true;
-                    clearTimeout(timeout);
-                    json(res, 500, { error: err.message });
-                  }
-                });
-
-                socket.on("data", () => {
-                  if (greeting && !socket.destroyed) {
-                    const command = body.command;
-                    if (!socket.__sentCommand) {
-                      socket.__sentCommand = true;
-                      socket.write(
-                        JSON.stringify({ execute: command }) + "\r\n"
-                      );
-                    }
-                  }
-                });
-              } catch (e) {
-                return json(res, 500, { error: e.message });
-              }
-
-              return;
-            }
-
-            let file;
+            let base;
+            let relative;
 
             if (pathname === "/" || pathname === "/index.html") {
-              file = path.join(WEB, "index.html");
+              base = WEB;
+              relative = "index.html";
             } else if (pathname.startsWith("/novnc/")) {
-              const relative = path.normalize(pathname.slice(7));
-              file = path.join(NOVNC, relative);
+              base = NOVNC;
+              relative = pathname.slice("/novnc/".length);
             } else {
-              file = path.join(WEB, path.normalize(pathname.slice(1)));
+              base = WEB;
+              relative = pathname.slice(1);
             }
 
-            if (!file.startsWith(WEB) && !file.startsWith(NOVNC)) {
+            const file = path.resolve(base, relative);
+            const resolvedBase = path.resolve(base);
+
+            if (
+              file !== resolvedBase &&
+              !file.startsWith(resolvedBase + path.sep)
+            ) {
               return json(res, 403, { error: "Forbidden" });
             }
 
@@ -608,57 +681,4 @@ jobs:
               }
 
               const ext = path.extname(file);
-              const types = {
-                ".html": "text/html",
-                ".js": "text/javascript",
-                ".css": "text/css",
-                ".png": "image/png",
-                ".svg": "image/svg+xml",
-                ".json": "application/json",
-                ".woff": "font/woff",
-                ".woff2": "font/woff2"
-              };
-
-              res.writeHead(200, {
-                "Content-Type": types[ext] || "application/octet-stream",
-                "Cache-Control": "no-store"
-              });
-              res.end(content);
-            });
-          });
-
-          const wss = new WebSocket.Server({ noServer: true });
-
-          server.on("upgrade", (req, socket, head) => {
-            const url = new URL(req.url, "http://localhost");
-
-            if (
-              url.searchParams.get("token") !== TOKEN ||
-              !["/websockify", "/qmp"].includes(url.pathname)
-            ) {
-              socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
-              socket.destroy();
-              return;
-            }
-
-            wss.handleUpgrade(req, socket, head, ws => {
-              const target = url.pathname === "/qmp"
-                ? "/tmp/webtras-qmp.sock"
-                : null;
-
-              const tcp = target
-                ? net.createConnection(target)
-                : net.createConnection(5900, "127.0.0.1");
-
-              ws.on("message", data => {
-                if (!tcp.destroyed) tcp.write(data);
-              });
-
-              tcp.on("data", data => {
-                if (ws.readyState === WebSocket.OPEN) {
-                  ws.send(data, { binary: true });
-                }
-              });
-
-              tcp.on("error", () => ws.close());
-          
+           
