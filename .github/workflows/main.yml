@@ -18,11 +18,11 @@ on:
         required: true
         default: "4096"
       cpu:
-        description: "Number of CPU cores"
+        description: "CPU cores"
         required: true
         default: "2"
       disk_size:
-        description: "Initial system disk size"
+        description: "System disk size"
         required: true
         default: "32G"
 
@@ -42,18 +42,68 @@ jobs:
       DEBIAN_FRONTEND: noninteractive
 
     steps:
+      # Node 24 compatible checkout action
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
+        with:
+          clean: true
+          persist-credentials: false
 
-      # FIX: refresh package indexes before installation.
-      # This is NOT apt-get upgrade.
+      # Remove old generated runtime configuration.
+      # Existing repository files are not deleted.
+      - name: Clean previous Webtras runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf webtras bin logs
+          rm -f start-vm.sh
+
+          rm -f /tmp/webtras-qmp.sock
+          rm -f /tmp/webtras-qemu.pid
+          rm -f /tmp/webtras-server.pid
+          rm -f /tmp/webtras-cloudflared.pid
+
+          mkdir -p \
+            webtras/web \
+            bin \
+            logs \
+            data/disks \
+            data/isos \
+            data/floppies \
+            data/uploads
+
+          echo "Previous runtime configuration cleaned."
+
+      - name: Validate settings
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          [[ "$RAM" =~ ^[0-9]+$ ]]
+          [[ "$CPU" =~ ^[0-9]+$ ]]
+          [[ "$DISK_SIZE" =~ ^[1-9][0-9]*(M|G|T)$ ]]
+
+          if [ "$RAM" -lt 512 ] || [ "$RAM" -gt 16384 ]; then
+            echo "RAM must be between 512 and 16384 MB."
+            exit 1
+          fi
+
+          if [ "$CPU" -lt 1 ] || [ "$CPU" -gt 8 ]; then
+            echo "CPU must be between 1 and 8."
+            exit 1
+          fi
+
+          echo "Settings validated."
+
+      # Refresh package indexes, but do not upgrade Ubuntu.
       - name: Refresh Ubuntu package indexes
         shell: bash
         run: |
           set -euo pipefail
 
           for attempt in 1 2 3; do
-            echo "Refreshing package indexes: attempt $attempt"
+            echo "apt-get update attempt $attempt"
 
             if sudo apt-get \
               -o Acquire::Retries=3 \
@@ -64,7 +114,7 @@ jobs:
             fi
 
             if [ "$attempt" -eq 3 ]; then
-              echo "Could not refresh Ubuntu package indexes."
+              echo "Package index update failed."
               exit 1
             fi
 
@@ -96,7 +146,7 @@ jobs:
           )
 
           for attempt in 1 2 3; do
-            echo "Installing packages: attempt $attempt"
+            echo "Package installation attempt $attempt"
 
             if sudo apt-get \
               -o Acquire::Retries=3 \
@@ -111,7 +161,6 @@ jobs:
               exit 1
             fi
 
-            echo "Retrying after refreshing package indexes..."
             sudo apt-get update
             sleep 10
           done
@@ -120,14 +169,12 @@ jobs:
           node --version
           npm --version
 
-      - name: Install WebSocket dependency
+      - name: Install WebSocket library
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p webtras
           cd webtras
-
           npm init -y >/dev/null
           npm install --omit=dev ws
 
@@ -135,8 +182,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
-          mkdir -p "$GITHUB_WORKSPACE/bin"
 
           case "$(dpkg --print-architecture)" in
             amd64) CF_ARCH="amd64" ;;
@@ -149,23 +194,15 @@ jobs:
 
           curl -fL --retry 5 --retry-delay 3 \
             "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}" \
-            -o "$GITHUB_WORKSPACE/bin/cloudflared"
+            -o bin/cloudflared
 
-          chmod +x "$GITHUB_WORKSPACE/bin/cloudflared"
-          "$GITHUB_WORKSPACE/bin/cloudflared" --version
+          chmod +x bin/cloudflared
+          bin/cloudflared --version
 
-      - name: Prepare VM storage
+      - name: Create system disk
         shell: bash
         run: |
           set -euo pipefail
-
-          mkdir -p \
-            data/disks \
-            data/isos \
-            data/floppies \
-            data/uploads \
-            logs \
-            webtras/web
 
           if [ ! -f data/disks/system.qcow2 ]; then
             qemu-img create -f qcow2 \
@@ -173,30 +210,6 @@ jobs:
           fi
 
           qemu-img info data/disks/system.qcow2
-
-      - name: Validate VM settings
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if ! [[ "$RAM" =~ ^[0-9]+$ ]] ||
-             [ "$RAM" -lt 512 ] ||
-             [ "$RAM" -gt 16384 ]; then
-            echo "RAM must be between 512 and 16384 MB."
-            exit 1
-          fi
-
-          if ! [[ "$CPU" =~ ^[0-9]+$ ]] ||
-             [ "$CPU" -lt 1 ] ||
-             [ "$CPU" -gt 8 ]; then
-            echo "CPU must be between 1 and 8."
-            exit 1
-          fi
-
-          if ! [[ "$DISK_SIZE" =~ ^[1-9][0-9]*(M|G|T)$ ]]; then
-            echo "Disk size must look like 512M, 32G or 1T."
-            exit 1
-          fi
 
       - name: Create QEMU launcher
         shell: bash
@@ -253,7 +266,7 @@ jobs:
               )
               ;;
             *)
-              echo "Unsupported architecture: $ARCH"
+              echo "Unknown architecture: $ARCH"
               exit 1
               ;;
           esac
@@ -283,7 +296,7 @@ jobs:
 
           chmod +x start-vm.sh
 
-      - name: Start virtual machine
+      - name: Start QEMU
         shell: bash
         run: |
           set -euo pipefail
@@ -295,17 +308,20 @@ jobs:
           test -f /tmp/webtras-qemu.pid
 
           if ! kill -0 "$(cat /tmp/webtras-qemu.pid)" 2>/dev/null; then
-            echo "QEMU process is not running."
+            echo "QEMU did not start."
             exit 1
           fi
 
-      - name: Create Webtras server and browser interface
+          echo "QEMU is running."
+
+      - name: Create Webtras server
         shell: bash
         run: |
           set -euo pipefail
 
-          export WEBTRAS_TOKEN="$(openssl rand -hex 32)"
-          echo "WEBTRAS_TOKEN=$WEBTRAS_TOKEN" >> "$GITHUB_ENV"
+          TOKEN="$(openssl rand -hex 32)"
+          echo "::add-mask::$TOKEN"
+          echo "WEBTRAS_TOKEN=$TOKEN" >> "$GITHUB_ENV"
 
           cat > webtras/server.js <<'SERVER'
           const http = require("http");
@@ -341,16 +357,19 @@ jobs:
             res.end(JSON.stringify(data));
           }
 
-          function bodyJSON(req, limit = 65536) {
+          function readJSON(req, limit = 65536) {
             return new Promise((resolve, reject) => {
               let data = "";
+
               req.on("data", chunk => {
                 data += chunk;
+
                 if (Buffer.byteLength(data) > limit) {
                   reject(new Error("Request too large"));
                   req.destroy();
                 }
               });
+
               req.on("end", () => {
                 try {
                   resolve(JSON.parse(data || "{}"));
@@ -358,6 +377,7 @@ jobs:
                   reject(new Error("Invalid JSON"));
                 }
               });
+
               req.on("error", reject);
             });
           }
@@ -379,26 +399,21 @@ jobs:
               const socket = net.createConnection("/tmp/webtras-qmp.sock");
               let buffer = "";
               let stage = 0;
-              let done = false;
+              let finished = false;
 
               const timer = setTimeout(() => {
-                if (!done) {
-                  done = true;
-                  socket.destroy();
-                  reject(new Error("QMP timeout"));
-                }
+                finish(new Error("QMP timeout"));
               }, 7000);
 
               function finish(error, result) {
-                if (done) return;
-                done = true;
+                if (finished) return;
+                finished = true;
                 clearTimeout(timer);
-                socket.end();
+                socket.destroy();
+
                 if (error) reject(error);
                 else resolve(result);
               }
-
-              socket.on("connect", () => {});
 
               socket.on("data", chunk => {
                 buffer += chunk.toString();
@@ -420,7 +435,9 @@ jobs:
                   if (stage === 0 && message.QMP) {
                     stage = 1;
                     socket.write(
-                      JSON.stringify({ execute: "qmp_capabilities" }) + "\r\n"
+                      JSON.stringify({
+                        execute: "qmp_capabilities"
+                      }) + "\r\n"
                     );
                     continue;
                   }
@@ -449,7 +466,7 @@ jobs:
 
               socket.on("error", err => finish(err));
               socket.on("close", () => {
-                if (!done) finish(new Error("QMP connection closed"));
+                if (!finished) finish(new Error("QMP socket closed"));
               });
             });
           }
@@ -506,7 +523,7 @@ jobs:
 
             if (pathname === "/api/disks/create" && req.method === "POST") {
               try {
-                const data = await bodyJSON(req);
+                const data = await readJSON(req);
                 const { name, format, size } = data;
 
                 const formats = [
@@ -529,7 +546,7 @@ jobs:
                   !/^[1-9][0-9]*(K|M|G|T)$/i.test(size)
                 ) {
                   return json(res, 400, {
-                    error: "Use a size such as 512M, 32G or 1T."
+                    error: "Use 512M, 32G or 1T."
                   });
                 }
 
@@ -546,7 +563,7 @@ jobs:
 
                 if (!Number.isSafeInteger(bytes) || bytes > MAX_DISK) {
                   return json(res, 400, {
-                    error: "Maximum virtual disk size is 2 TB."
+                    error: "Maximum disk size is 2 TB."
                   });
                 }
 
@@ -556,7 +573,7 @@ jobs:
                 try {
                   await fs.promises.access(destination);
                   return json(res, 409, {
-                    error: "A disk with this name already exists."
+                    error: "Disk already exists."
                   });
                 } catch {}
 
@@ -577,7 +594,7 @@ jobs:
 
             if (pathname === "/api/qmp" && req.method === "POST") {
               try {
-                const data = await bodyJSON(req);
+                const data = await readJSON(req);
                 const allowed = [
                   "system_reset",
                   "system_powerdown",
@@ -603,12 +620,15 @@ jobs:
                 url.searchParams.get("name") || "upload.bin"
               );
 
+              if (!["isos", "uploads"].includes(target)) {
+                return json(res, 400, { error: "Invalid upload target." });
+              }
+
               if (!/^[a-zA-Z0-9_.-]{1,120}$/.test(name)) {
                 return json(res, 400, { error: "Invalid filename." });
               }
 
-              const directory =
-                target === "isos" ? ISOS : UPLOADS;
+              const directory = target === "isos" ? ISOS : UPLOADS;
               const destination = path.join(directory, name);
 
               if (fs.existsSync(destination)) {
@@ -635,9 +655,7 @@ jobs:
               req.pipe(output);
 
               output.on("finish", () => {
-                if (!failed) {
-                  json(res, 201, { ok: true, name, bytes });
-                }
+                if (!failed) json(res, 201, { ok: true, name, bytes });
               });
 
               output.on("error", err => {
@@ -664,21 +682,14 @@ jobs:
               relative = pathname.slice(1);
             }
 
-            const file = path.resolve(base, relative);
-            const resolvedBase = path.resolve(base);
+            const root = path.resolve(base);
+            const file = path.resolve(root, relative);
 
             if (
-              file !== resolvedBase &&
-              !file.startsWith(resolvedBase + path.sep)
+              file !== root &&
+              !file.startsWith(root + path.sep)
             ) {
               return json(res, 403, { error: "Forbidden" });
             }
 
             fs.readFile(file, (err, content) => {
-              if (err) {
-                res.writeHead(404);
-                return res.end("Not found");
-              }
-
-              const ext = path.extname(file);
-           
